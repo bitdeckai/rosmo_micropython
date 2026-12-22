@@ -2,8 +2,8 @@ from micropyserver import MicroPyServer
 import network
 from secrets import WIFI_NAME, WIFI_PASS
 from RosMo import RosMo
-from time import sleep
-from machine import Timer
+from machine import UART
+from RosMo_Navigation import Navigation
 import RosMo_WebInterface
 
 lastCtrlCmd = "/STP"
@@ -18,23 +18,50 @@ def connect():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     wlan.connect(WIFI_NAME, WIFI_PASS)
-    while wlan.isconnected() == False:
-        print('Waiting for connection...')
-        sleep(1)
-    ip = wlan.ifconfig()[0]
-    print(f'Connected on {ip}')
-    return ip
+    print("Waiting for Wi-Fi; Radio navigation available")
+    return wlan
+
+def tick():
+    global ip, lastCtrlCmd
+    nav.tick(uart)
+    if nav.state != "Manual":
+        lastCtrlCmd = "/STP"
+    if wlan.isconnected():
+        if not ip:
+            ip = wlan.ifconfig()[0]
+            print("Connected on", ip)
+    elif ip:
+        ip = None
+        if nav.target and nav.source == "Wi-Fi":
+            nav.stop("Stopped: Wi-Fi disconnected")
+
+def status(request):
+    server.send("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n" + nav.status())
+
+def goto(request):
+    global lastCtrlCmd
+    lastCtrlCmd = "/STP"
+    try:
+        path = request.split("\r\n", 1)[0].split(" ")[1]
+        args = dict(pair.split("=") for pair in path.split("?", 1)[1].split("&"))
+        x, y = float(args["x"]), float(args["y"])
+    except (ValueError, IndexError, KeyError):
+        nav.stop("Rejected: expected numeric X and Y")
+    else:
+        nav.goto("Wi-Fi", x, y)
+    status(request)
 
 def show_index(request):
     ''' main request handler '''
     html = webpage()
-    server.send(html)
+    server.send("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + html)
 
 def control_action(request):
     global lastCtrlCmd
     lastCtrlCmd = request
     parts = request.split('/')
-    cmd = parts[1].split('?')[0]
+    cmd = parts[1].split('?')[0].split(" ")[0]
+    nav.stop("Stopped" if cmd == "STP" else "Manual")
     if cmd == "STP":
         rosmo.car.stop()
     elif cmd == "FW":
@@ -52,40 +79,45 @@ def control_action(request):
     else:
         rosmo.car.stop()
         
-    html = webpage()
-    server.send(html)
+    show_index(request)
 
 def setSpeed(request):
     global lastCtrlCmd
     parts = request.split('/')
-    cmd = parts[1].split('?')[0]
+    cmd = parts[1].split('?')[0].split(" ")[0]
     if cmd == "SS":
         RosMo_WebInterface.speed = 0.2
     elif cmd == "SF":
         RosMo_WebInterface.speed = 1
     else:
         RosMo_WebInterface.speed = 0.5
-    control_action(lastCtrlCmd) #re apply last control action with new speed
+    if nav.state == "Manual":
+        control_action(lastCtrlCmd)
+    else:
+        show_index(request)
     
 def setPhone(request):
     RosMo_WebInterface.interface = "phone"
-    html = webpage()
-    server.send(html)
+    show_index(request)
     
 def setPC(request):
     RosMo_WebInterface.interface = "PC"
-    html = webpage()
-    server.send(html)
+    show_index(request)
 
 #------------------CODE--------------------
 
 
 rosmo = RosMo()
-
-ip = connect()
+rosmo.car.stop()
+nav = Navigation(rosmo.car)
+wlan = connect()
+ip = None
+uart = UART(1, baudrate=115200, rx=18, tx=17, rxbuf=4096, timeout=0)
 server = MicroPyServer()
 ''' add routes '''
 server.add_route("/", show_index)
+server.add_route("/status", status)
+server.add_route("/goto", goto, method="POST")
 server.add_route("/UPD", show_index)
 server.add_route("/STP", control_action)
 server.add_route("/FW", control_action)
@@ -101,4 +133,8 @@ server.add_route("/PH", setPhone)
 server.add_route("/PC", setPC)
 
 ''' start server '''
-server.start()
+try:
+    server.start(tick)
+finally:
+    rosmo.car.stop()
+    uart.deinit()

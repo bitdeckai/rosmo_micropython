@@ -50,6 +50,21 @@
 3. Shell 打印 `Connected on 192.168.x.x` 后，用同一局域网内的手机或电脑访问 `http://实际IP/`。先低速验证转向和停止，再落地测试。当前网页遥控不使用编码器做闭环调速。
 4. 手动运行成功后，如需开机自启，把入口脚本**另存为开发板根目录下的 `main.py`**，然后重启验证。如果之后修改入口脚本，也要更新板上的 `main.py`。
 
+## 5. Lighthouse 地面导航：网页和 Crazyradio
+
+将 [RosMo_Navigation.py](RosMo_Navigation.py)、[RosMo_WebServer.py](RosMo_WebServer.py)、[RosMo_WebInterface.py](RosMo_WebInterface.py)、[micropyserver.py](micropyserver.py) 和 [uart2_protocol.py](uart2_protocol.py) 上传到板子根目录，保留 `main.py` 中的 `import RosMo_WebServer`，重启。不要同时运行独立串口调试脚本。Wi-Fi 在后台连接，无需等待 IP 即可接收 Radio 指令。
+
+默认 `DRIVE_ENABLED = False`，GOTO 只预览；**原手动方向按钮仍会驱动电机**。断开动力，先看 Shell 或网页中的 PREVIEW。飞控 +X 朝车左，车头航向为 Yaw − 90°，左转时航向应增大。手推车验证方向、剩余距离和停车。确认后才将 [RosMo_Navigation.py](RosMo_Navigation.py) 中的开关改为 `True` 并重新上传、重启。先架空测试，再在空地短距离测试，随时可以切断动力。
+
+- 网页：打开 `http://实际IP/`，输入世界坐标 X、Y（米），按 GOTO。STOP 取消目标，手动方向键接管。仅在可信局域网使用。
+- Radio：退出 CFclient，从独立的 `bolt_py` 目录运行（替换实际 URI，首次发送前执行 `python -m pip install cflib`）：
+
+```powershell
+python .\swarm_goto.py --target radio://0/80/2M/E7E7E7E7E7 2 1 0 0
+```
+
+两路新目标替换旧目标，Radio 的 `--relative` 按世界轴增量计算。Radio ACK 只表示已转发，不是到达；发送端退出不会停车。只控制 XY，忽略 Z、最终 Yaw 和 duration，距离小于 5 cm 停车。遥测超时 250 ms、扩展板故障、翻倒/锁定、导航超时 30 s 或驱动时 5 s 无明显进展均取消导航。Wi-Fi 断网会取消网页目标，关闭网页不等于断网。当前没有避障，也无法仅凭 UART 数据持续到达确认 Lighthouse 基站仍可见。
+
 ## 常见问题
 
 | 现象 | 处理方法 |
@@ -58,5 +73,5 @@
 | `no module named 'micropyserver'`，左下只有 `boot.py` | 把项目的 `.py` 文件上传到板子根目录，再运行。`micropyserver.py` 已包含在项目中。 |
 | 自启时在 `micropyserver.py` 报 `'NoneType' object has no attribute 'close'` | 将修正后的 `micropyserver.py` 重新上传并覆盖板上的旧文件。用板子的 RESET 按钮重启（不要按 F5）；如果还有异常，查看新的完整报错。 |
 | Thonny 找不到 COM 口或提示端口被占用 | 检查 USB 数据线和设备管理器；关掉正在占用同一串口的工具，再重连。 |
-| 一直显示 `Waiting for connection...` | 检查 2.4 GHz Wi-Fi 名称和密码。改完记得重新上传 `secrets.py`，再重启运行。 |
+| 一直显示 `Waiting for Wi-Fi` | 检查 2.4 GHz Wi-Fi 名称和密码。改完记得重新上传 `secrets.py`，再重启运行。 |
 | 打印了 IP，但网页打不开 | 确认浏览器使用 `http://`，手机或电脑与小车在同一局域网，访客网络没有隔离设备。不要把控制端口映射到公网。 |

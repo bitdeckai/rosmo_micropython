@@ -29,6 +29,7 @@ import re
 import socket
 import sys
 import io
+import select
 
 
 class MicroPyServer(object):
@@ -44,17 +45,25 @@ class MicroPyServer(object):
         self._on_error_handler = None
         self._sock = None
 
-    def start(self):
+    def start(self, tick=None):
         """ Start server """
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._sock.bind((self._host, self._port))
             self._sock.listen(1)
+            poll = select.poll()
+            poll.register(self._sock, select.POLLIN)
             print("Server start")
             while self._sock is not None:
+                if tick:
+                    tick()
+                    if not poll.poll(20):
+                        continue
                 self._connect, address = self._sock.accept()
                 try:
+                    if tick:
+                        self._connect.settimeout(0.1)
                     request = self.get_request()
                     if len(request) == 0:
                         continue
@@ -66,6 +75,8 @@ class MicroPyServer(object):
                         route["handler"](request)
                     else:
                         self._route_not_found(request)
+                except OSError as e:
+                    print("HTTP socket error:", e)
                 except Exception as e:
                     self._internal_error(e)
                 finally:

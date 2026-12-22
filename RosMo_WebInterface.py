@@ -138,6 +138,39 @@ def getCSS():
         """
     return str(css)
 
+NAV_PANEL = """
+<section style="font-size:18px;padding:10px">
+  <strong>GOTO &middot; XY (m) &middot; Z = 0</strong>
+  <pre id="pose" style="white-space:pre-wrap">Connecting...</pre>
+  <form id="goal">
+    X <input name="x" type="number" required step="any" value="2" style="width:90px;padding:12px">
+    Y <input name="y" type="number" required step="any" value="1" style="width:90px;padding:12px">
+    <button style="padding:12px">GOTO</button>
+  </form>
+  <form action="/STP"><button style="background:#bc2828;color:white;padding:12px 60px">STOP</button></form>
+  <p>Manual controls below drive motors even in PREVIEW.</p>
+</section>
+<script>
+history.replaceState(null, '', '/');
+const pose = document.getElementById('pose');
+async function update(url, method) {
+  try {
+    const response = await fetch(url, {method, cache:'no-store'});
+    pose.textContent = await response.text();
+  } catch (err) { pose.textContent = 'Connection lost'; }
+}
+document.getElementById('goal').onsubmit = e => {
+  e.preventDefault();
+  update('/goto?' + new URLSearchParams(new FormData(e.target)), 'POST');
+};
+async function refresh() {
+  await update('/status', 'GET');
+  setTimeout(refresh, 500);
+}
+refresh();
+</script>
+"""
+
 def controlTable(dist):
     global interface
     global speed
@@ -154,6 +187,7 @@ def controlTable(dist):
         link = "<form action='./PH'><input type='submit' value='Phone Interface' /></form>"
 
     control = f"""
+      {NAV_PANEL}
       <h3 class='control'>Control</h3>
       <table>
         <tr>
