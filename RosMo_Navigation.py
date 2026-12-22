@@ -47,7 +47,8 @@ class Navigation:
         self.target = (x, y)
         self.source = source
         self.started = self.progress = now
-        self.best = math.inf
+        self.best_distance = math.inf
+        self.best_error = None
         self.state = "Starting"
         print(self.status())
         return True
@@ -99,14 +100,25 @@ class Navigation:
         if time.ticks_diff(now, self.started) >= 30000:
             self.stop("Stopped: navigation timeout")
             return
-        if distance < self.best - 0.02:
-            self.best = distance
+        error = wrap(math.degrees(math.atan2(dy, dx)) - heading)
+        turning = abs(error) > 12
+        # Switching near 12 degrees must not keep a stalled car running.
+        if turning:
+            if self.best_error is None:
+                self.best_error = abs(error)
+            elif abs(error) <= self.best_error - 5:
+                self.best_error = abs(error)
+                self.progress = now
+        elif distance <= self.best_distance - 0.02:
+            self.best_distance = distance
+            self.best_error = None
             self.progress = now
         if DRIVE_ENABLED and time.ticks_diff(now, self.progress) >= 5000:
-            self.stop("Stopped: no progress")
+            phase = "turning" if turning else "forward"
+            self.stop("Stopped: no progress (%s) | %.3f m | error %+.1f deg" %
+                      (phase, distance, error))
             return
-        error = wrap(math.degrees(math.atan2(dy, dx)) - heading)
-        if abs(error) > 12:
+        if turning:
             action = "Left" if error > 0 else "Right"
             if DRIVE_ENABLED:
                 turn = self.car.turn_left if error > 0 else self.car.turn_right

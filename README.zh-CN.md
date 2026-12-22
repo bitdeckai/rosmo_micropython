@@ -54,7 +54,9 @@
 
 将 [RosMo_Navigation.py](RosMo_Navigation.py)、[RosMo_WebServer.py](RosMo_WebServer.py)、[RosMo_WebInterface.py](RosMo_WebInterface.py)、[micropyserver.py](micropyserver.py) 和 [uart2_protocol.py](uart2_protocol.py) 上传到板子根目录，保留 `main.py` 中的 `import RosMo_WebServer`，重启。不要同时运行独立串口调试脚本。Wi-Fi 在后台连接，无需等待 IP 即可接收 Radio 指令。
 
-默认 `DRIVE_ENABLED = False`，GOTO 只预览；**原手动方向按钮仍会驱动电机**。断开动力，先看 Shell 或网页中的 PREVIEW。飞控 +X 朝车左，车头航向为 Yaw − 90°，左转时航向应增大。手推车验证方向、剩余距离和停车。确认后才将 [RosMo_Navigation.py](RosMo_Navigation.py) 中的开关改为 `True` 并重新上传、重启。先架空测试，再在空地短距离测试，随时可以切断动力。
+首次测试先将 [RosMo_Navigation.py](RosMo_Navigation.py) 中的 `DRIVE_ENABLED` 设为 `False`，GOTO 只预览；**原手动方向按钮仍会驱动电机**。断开动力，先看 Shell 或网页中的 PREVIEW。飞控 +X 朝车左，车头航向为 Yaw − 90°，左转时航向应增大。手推车验证方向、剩余距离和停车。确认后才将开关改为 `True` 并重新上传、重启。先架空测试，再在空地短距离测试，随时可以切断动力。
+
+`Stopped: no progress` 表示驱动模式下连续 5 秒无明显进展。`turning` 表示停车时在转向，航向绝对误差每改善 5° 计一次进展；`forward` 表示停车时在前进，首次进入前进阶段开始计时，之后剩余距离每减少 2 cm 计一次进展。反复切换动作本身不会重置计时。
 
 - 网页：打开 `http://实际IP/`，输入世界坐标 X、Y（米），按 GOTO。STOP 取消目标，手动方向键接管。仅在可信局域网使用。
 - Radio：退出 CFclient，从独立的 `bolt_py` 目录运行（替换实际 URI，首次发送前执行 `python -m pip install cflib`）：

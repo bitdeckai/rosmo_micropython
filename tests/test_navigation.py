@@ -30,6 +30,7 @@ class NavigationTest(unittest.TestCase):
     def feed(self, data):
         self.nav.tick(Mock(read=Mock(return_value=data)))
 
+    @patch.object(nav, "DRIVE_ENABLED", False)
     def test_radio_preview_and_duplicate(self):
         target = frame(2, struct.pack(GOTO_FORMAT, 42, 2, 1, 0, 0, 2, 0))
         self.feed(pose(0.024, 0.041, 167.32) + target[:8])
@@ -51,6 +52,27 @@ class NavigationTest(unittest.TestCase):
         self.car.forward.assert_called_once()
         self.feed(pose(1.96, 1, -170))
         self.assertEqual(self.nav.state, "Arrived")
+        self.assertEqual(self.car.method_calls[-1][0], "stop")
+
+    @patch.object(nav, "DRIVE_ENABLED", True)
+    def test_turn_progress_then_stalled_forward(self):
+        self.feed(pose(0, 0, 160))
+        self.nav.goto("Radio", 1, 0)
+        for self.now in range(0, 6001, 200):
+            self.feed(pose(0, 0, 160 - self.now / 100))
+        self.assertIn("Forward", self.nav.state)
+        for self.now in range(6200, 11001, 200):
+            self.feed(pose(0, 0, 100))
+        self.assertIn("no progress (forward)", self.nav.state)
+        self.assertEqual(self.car.method_calls[-1][0], "stop")
+
+    @patch.object(nav, "DRIVE_ENABLED", True)
+    def test_turn_oscillation_does_not_reset_timeout(self):
+        self.feed(pose(0, 0, 135))
+        self.nav.goto("Radio", 1, 0)
+        for self.now in range(0, 5001, 200):
+            self.feed(pose(0, 0, 135 if self.now % 400 else 45))
+        self.assertIn("no progress (turning)", self.nav.state)
         self.assertEqual(self.car.method_calls[-1][0], "stop")
 
     def test_timeout_and_fault_cancel(self):
