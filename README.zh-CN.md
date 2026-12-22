@@ -1,0 +1,62 @@
+# Rosmo MicroPython：Windows 部署指南
+
+适用于按 [Rosmo 装机指南](https://rosmo-robot.github.io/build/) 搭好的 ESP32-S3 小车。**Rosmo 的 `.py` 文件不需要编译**：首次刷入 MicroPython 固件，之后通过 Thonny 上传代码。修改代码后只需重新上传改动的文件，不用重新刷固件。
+
+要改用积木编程和安卓手柄，请看 [MicroBlocks 中文指南](../MicroBlocks/README.md)。
+
+## 1. 连接 ESP32-S3
+
+1. 先关闭电机供电，用支持数据传输的 USB 线连接开发板和电脑。
+2. 打开 Windows「设备管理器 → 端口（COM 和 LPT）」，记下开发板的端口号。分不清时，拔插一次 USB，观察哪个端口消失又出现。
+3. 打开 [Thonny](https://thonny.org/)，选择「工具 → 选项 → 解释器 → **MicroPython (ESP32)**」。ESP32-S3 也选这一项。选择实际 COM 口，点「确认」。
+4. 在 Thonny 底部 Shell 输入 `import network`。如果无报错并回到 `>>>`，直接跳到第 3 节。
+
+## 2. 仅首次需要：刷入 MicroPython 固件
+
+使用项目自带的 ESP32-S3 Octal PSRAM 固件时，可直接按 [本地固件烧录说明](bin/README.md) 操作，完成后跳到第 3 节。
+
+1. 从 [MicroPython ESP32-S3 固件页](https://micropython.org/download/ESP32_GENERIC_S3/) 下载与模块匹配的稳定版 `.bin`，不要选 `.app-bin` 或 `.uf2`。带 Octal PSRAM 的模块（如 `N8R8` 或 `N16R8`）选 `spiram-oct` 版。
+2. 关闭 Thonny 或断开其串口连接。确保电脑已安装 Python 3，在固件下载目录打开 PowerShell。将命令中的 `COM18` 和 `firmware.bin` 换成实际端口号和文件名。
+
+   **`erase-flash` 会清空板上的固件和文件；有需要保留的内容先备份。**
+
+   ```powershell
+   py -m pip install esptool
+   py -m esptool --chip esp32s3 --port COM18 erase-flash
+   py -m esptool --chip esp32s3 --port COM18 write-flash 0x0 ".\firmware.bin"
+   ```
+
+3. 如果卡在 `Connecting...`，按住 **BOOT**，短按 **RESET/EN**，再松开 **BOOT**，重新确认 COM 口后重试。
+4. 刷写完成后短按 **RESET/EN** 正常启动，再按第 1 节连接 Thonny。
+
+## 独立调试 Crazyflie UART2 v2（无需 Wi-Fi）
+
+1. 断开电机动力电源。飞控 TX2 接 ESP32-S3 GPIO18（RosMo mikroBUS RX），双方共地，3.3 V 逻辑电平。不要将飞控 TX2 接到 USB 调试口。GPIO17 为 UART1 TX，单向调试不需要接线。
+2. 在 Thonny「视图 → 文件」中，把 [共享解码器 uart2_protocol.py](../crazyflie_uart_position/crazyflie-firmware/examples/app_uart/micropython/uart2_protocol.py) 上传到设备根目录 `/`。只需这个依赖，不要用示例里的 `main.py` 覆盖网页入口。固件需要支持 `binascii.crc32`。
+3. 在 Thonny 停止现有程序，打开本地 [RosMo_UART.py](./RosMo_UART.py)，按 **F5**，在底部 **Shell** 查看结果。每秒汇总一次遥测，GOTO 到达时立即显示。脚本不连接 Wi-Fi、不初始化电机。按 **Ctrl+C** 退出，重启恢复原来的网页服务。
+4. 等待飞控启动约 2 秒。稳定后应接近 50 Hz、5100 B/s（无 GOTO 时）。有字节却无遥测时，确认飞控运行 [v2 固件](../crazyflie_uart_position/uart2_protocol.MD)。序号不连续也可能来自飞控重启，并非精确丢包数。
+
+## 3. 配置 Wi-Fi 并上传代码
+
+1. 在电脑上编辑并保存 [`secrets.py`](secrets.py)，把 `WIFI_NAME` 和 `WIFI_PASS` 改成你的 **2.4 GHz Wi-Fi** 名称和密码。不要公开或提交填有真实密码的文件。
+2. 在 Thonny 选择「视图 → 文件」。左上「此电脑」是本地文件，左下「MicroPython 设备」才是开发板上的文件。
+3. 在左上选择项目根目录的所有 `.py` 文件，右键「上传到 /」。不需要上传 `__pycache__`、`images` 或文档，也不要修改板子已有的 `boot.py`。
+4. 确认左下能看到 `micropyserver.py`、`secrets.py`、`RosMo_WebServer.py` 等文件。只运行电脑上的入口文件，不会自动把它的依赖传到板上。
+
+## 4. 运行网页遥控
+
+1. 把小车垫稳，确保车轮离地，再接通电机供电。
+2. 在 Thonny 左下双击打开板子上的 [`RosMo_WebServer.py`](RosMo_WebServer.py)，按 **F5**。
+3. Shell 打印 `Connected on 192.168.x.x` 后，用同一局域网内的手机或电脑访问 `http://实际IP/`。先低速验证转向和停止，再落地测试。当前网页遥控不使用编码器做闭环调速。
+4. 手动运行成功后，如需开机自启，把入口脚本**另存为开发板根目录下的 `main.py`**，然后重启验证。如果之后修改入口脚本，也要更新板上的 `main.py`。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| `No module named 'network'`，右下角显示「本地 Python3」 | 切换到 **MicroPython (ESP32)** 和实际 COM 口。`network` 由板上的固件提供，不需要 `pip` 安装。 |
+| `no module named 'micropyserver'`，左下只有 `boot.py` | 把项目的 `.py` 文件上传到板子根目录，再运行。`micropyserver.py` 已包含在项目中。 |
+| 自启时在 `micropyserver.py` 报 `'NoneType' object has no attribute 'close'` | 将修正后的 `micropyserver.py` 重新上传并覆盖板上的旧文件。用板子的 RESET 按钮重启（不要按 F5）；如果还有异常，查看新的完整报错。 |
+| Thonny 找不到 COM 口或提示端口被占用 | 检查 USB 数据线和设备管理器；关掉正在占用同一串口的工具，再重连。 |
+| 一直显示 `Waiting for connection...` | 检查 2.4 GHz Wi-Fi 名称和密码。改完记得重新上传 `secrets.py`，再重启运行。 |
+| 打印了 IP，但网页打不开 | 确认浏览器使用 `http://`，手机或电脑与小车在同一局域网，访客网络没有隔离设备。不要把控制端口映射到公网。 |
