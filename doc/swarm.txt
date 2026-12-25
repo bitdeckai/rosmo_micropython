@@ -1,0 +1,148 @@
+RosMo 车端 UDP 服务（可选，替代 WebServer）
+
+一、上传与只读验证
+1. 先切断电机电源；不要让原来的 main.py 自动运行 import RosMo_WebServer。
+   如果板上已有该文件，先备份、停止程序并在板上改名，重启至空闲 REPL。
+   两个程序不能同时占用 UART、PWM 或编码器。此方案不修改原 WebServer。
+2. 在 Thonny 选择 ESP32 MicroPython。把 uart2_protocol.py、swarm.json、
+   本机配置好的 secrets.py（WIFI_NAME、WIFI_PASS）上传到板上根目录。
+   把 RosMo_Swarm.py 也保存到根目录，打开这个脚本按 F5。无需安装 pip 包。
+   手动运行成功后，按 Ctrl+C 停止程序，上传本项目 main.py 到开发板根目录。
+   入口须在 import RosMo_Swarm 后调用 RosMo_Swarm.main()。按 RESET 或重新
+   上电验证，不要按 F5。启动后保持锁定。恢复网页模式时移除这两行再启用网页入口。
+   使用 STA 加入同一隔离局域网；从路由器确认各车 IPv4，建议固定租约。
+   每车设置唯一正整数 id，可大于 15 且无需连续；与上位机配置一致。
+   name 可选，最长 32 个字符，留空自动使用 Car 加编号。上电后在上位机
+   “设备管理”中选择同一网段的网卡与 UDP 端口，点击“搜索实车 (Wi-Fi)”。
+   group 是整数分组标签，不是权限；port 默认 4210。车辆总数由上位机配置决定。
+   controller_ip 留空允许可信局域网内任一控制端申请控制；填写固定 IPv4 后仅
+   该来源可以解锁、运动、续期和复位。其他主机仍可监视和请求停车。
+3. UART1 为 115200，ESP RX18 接定位板 TX2，TX17 不需要接线，共地，3.3 V。
+   需要 uart2_protocol.py 对应的 v2 遥测。车头角 = yaw_deg - 90°，
+   范围 [-180,180)，世界 +X 为 0°，逆时针为正。检查坐标、朝向和电量。
+4. 当前 swarm.json 专用于已核实 legacy 电机、AB 接线和 UART0 隔离的 Car01，
+   采用四轮速度 PID，其他车辆请先撤销 uart0_free 和接线确认。
+   需要同时上传 RosMo_Wheels.py。其他车首次测试请先改为 drive=false、
+   wheels.confirmed=false、wheels.layout="unverified"，不要照搬接线确认。
+   只监控时 drive=false、encoder_only=false，不初始化电机 GPIO，仍可发 hello
+   看遥测。enabled=false 时不能解锁。监控模式不会接管或关闭其他程序留下的 PWM。
+
+二、驱动选择与实车安全
+保留每车原有 id、group、网络及标定数据。更新 RosMo_Swarm.py、RosMo_Wheels.py
+和 swarm.json 后重启。drive=false、encoder_only=false 为只监控模式。
+
+编码器标定：先按 wheels.txt 核实布局、逻辑电平、UART0 和 USB 隔离要求。
+断开电机动力电源，单独给编码器供电。上传 RosMo_Wheels.py，按实际核查结果
+填写 wheels.layout、confirmed、uart0_free，v0.9 还需 usb_free、gpio0_verified。
+保持 drive=false，设 encoder_only=true，重启。不初始化电机 PWM，不接受解锁。
+上位机单选车辆 → 轮速 / 编码器。逐轮向前手转 10 圈，计数变化量 Δ 为
+结束值减起始值。对应 cpr=abs(Δ)/10，signs 为 Δ 的符号。Δ 为零、方向
+不稳定或其他轮计数联动时检查接线，不启用驱动。原始计数不应用 signs。
+
+定位速度 PI：drive_mode="pose_pi"（仅 legacy），使用 V2 速度在车头方向的
+投影做滤波和 PI 调节，直行基础占空比最高 28%，差速纠偏单侧最高 30%。
+目标在前方时连续差速转弯，偏角越大前进分量越小。AB 仅记录原始计数，
+不提供轮速保护和点动。架空或受阻时定位速度不代表轮速，不要持续给目标。
+控制参数未经实车整定，速度框不是硬限速。Car01 使用 6 V、150 RPM 电机
+（带固定座），编码器每圈计数仍需实测。
+
+四轮闭环：encoder_only=false、drive_mode="pi" 或 "pid"（增加滤波微分）。
+Car01 轮径 0.044 m、轮距 0.073 m。PCNT 从零正向 10 圈、方向修正后计数为
+6930、6931、6932、6948（左后、右后、左前、右前），各轮除以 10 得到单倍 CPR。
+Car01 配置 pcnt="x4"，驱动内部自动将单倍 CPR 乘四，配置文件中不要再乘四。
+上位机和测试脚本显示四倍频计数，正向每圈约 2772、2772、2773、2779。
+先断开电机动力、手转复核计数，再架空检查四轮低速反馈及停车。
+先读同目录 wheels.txt。仅在测量确认本车符合 legacy 或 v0.9 布局之一、
+GPIO43/44 已与 UART0/串口桥隔离且四轮均完成校准后，才可上传 RosMo_Wheels.py
+并填写 swarm.json 中的 wheels。不能直接按 v0.9 图纸假定引脚匹配。
+数组顺序均为左后、右后、左前、右前（RL RR FL FR）。cpr 是每个输出轴转一圈
+编码器 B 上升沿计数；signs 是实测方向 +1 或 -1，默认值不是校准结果。
+diameter 为轮径，track 为左右轮距，单位 m。0 表示未知，不能启用。
+核实后才设 confirmed=true、uart0_free=true，最后设顶层 drive=true 并重新 F5。
+配置不合格时驱动初始化会拒绝启动。先架空轮胎、限流、低速单车试验，
+确认四轮方向、编码器反馈、停止和掉线保护，再在隔离空场使用。
+软件不避障、不防碰撞。必须有人看护，备好独立电机断电开关和硬件看门狗。
+软件只能在运行时检查超时；解释器冻结期间不能保证 300 ms 内切断 PWM。
+UDP 无身份认证或加密，只在可信隔离网络中使用，不对公网开放。
+
+开环备选：仅适用于已逐个验证 RosMo_4wd 旧版电机引脚和方向的车辆。
+须明确设置 wheels.layout="legacy"、wheels.confirmed=true、encoder_only=false、
+drive_mode="pwm"，完成断电与架空检查后才可设 drive=true。不配置 AB 引脚。
+仅接受导航目标，拒绝 vel/rpm 点动。沿用 50 Hz，转向 20%，直行 22%，
+0.25 到 0.10 m 基础功率平滑降至 16%，差速修正方向，小于 0.05 m 停车。
+速度字段不参与开环功率调节。
+没有编码器堵转、逆转或超速保护，保留定位、心跳、无进展与任务超时保护。
+不要以此替代闭环调速或精确限速；切换模式须停车、断电检查并重启。
+状态包 drive_mode 为 monitor、encoder、pose_pi、pi、pid 或 pwm；仅 encoder、pose_pi、
+pi 和 pid 的 counts 为实际计数，只有 pi 和 pid 的 rpm 和 setpoint 是有效轮速数据。
+
+三、协议 v1
+发现设备：在指定局域网内向车端端口广播
+{"v":1,"cmd":"discover","nonce":"0123456789abcdef0123456789abcdef"}。
+nonce 为随机 32 位十六进制串。车端以单播回送 cmd=device、device=BitdeckCar、
+v、nonce、id、name、group、port、mac、enabled（驱动已配置）、estop。
+发送方从响应源地址取得实际 IPv4。发现不建立会话、不订阅、不续期或解锁。
+MAC 用于匹配设备，并非身份认证。部署时只使用可信隔离网络。
+
+向单车 IP:port 单播，每个 UDP 数据报一个 UTF-8 JSON 对象，请求最多 1200 字节。
+导航命令 goto/radio/pose/radio_pose 接受 timeout_ms（1–3600000 的整数，缺省 600000）。
+task_timer=true 表示支持剩余时限。上位机每次下发整条任务的剩余毫秒，Radio 等待也计时。
+暂停通过停车取消当前命令，恢复时只下发剩余路径和剩余时限。超时 goto_timeout 停车并上锁。
+pose_v1=true 表示 PI/PID 支持 pose 和 radio_pose。参数在 goto 基础上增加 heading
+（世界车头角度，-180 至 180）和 via（最多 60 个 [x毫米,y毫米] 整数途经点，终点另用 x,y 米），
+速度不超过 0.25 m/s。radio_pose 按 radio 匹配 UART 终点，航向和途经点由 UDP 窗口指定。
+route_index 从 0 开始。连续跟踪后必要时 aligning 原地对准，再 settling 停稳复核。
+距离 <5 cm、角差 <5°、线速 <0.03 m/s、角速绝对值 <0.10 rad/s、各轮 <3 RPM，
+持续 200 ms 并收到至少 3 个新定位帧才 arrived。偏出容差、失去进展或无法停稳则 pose_failed。
+例如 {"v":1,"id":1,"session":"0123456789abcdef0123456789abcdef","seq":1,"cmd":"hello"}
+同一套接字收发，session 使用每次启动随机产生的 UUID 的 32 位十六进制字符串。
+按源 IP、源端口、session 三者绑定；seq 是 1..2147483647 严格递增整数。
+每次请求用新序号，拒绝后也不要重用。每次启动最多记录 64 个会话，满后拒绝
+新会话，停机检查再重启；有效的停止指令即使序号过旧或会话已满也优先停车。
+只接受以下小写 cmd，数值必须为有限 JSON 数字（非字符串、非布尔）：
+  hello       仅订阅状态，2 秒有效，建议每秒刷新；最多保留最近 8 个订阅。
+  arm         显式解锁，要求硬件已配置、定位有效、无故障、未急停、无其他所有者。
+  heartbeat   仅所有者可续期，建议每 100 ms 一次。其他命令都不续期。
+  goto        x,y 为绝对世界坐标，各在 [-10,10] m；speed 为 (0,0.5] m/s。
+              航向误差小于 90° 时边走边转，达到 90° 才原地调头，距离小于 5 cm 到达。
+              PID 定点接近（距离小于 15 cm）时，外轮前进至少 10 RPM 且内轮
+              目标绝对值低于 5 RPM，内轮目标归零，外轮不变。不影响点动或原地调头。
+              转向时车头向任意方向净转动至少 3° 即刷新进展时间，前进时
+              需接近目标至少 2 cm。10 秒无进展或任务到时则停车。单车 goto/radio
+              可带 keep_armed=true，无进展时清除目标但保留有效会话，不自动重试。
+              stalled 状态的 stall 字段记录最后一段转向或前进的持续毫秒数、
+              航向误差减少量和接近距离。pose_pi 还返回四轮原始计数净变化
+              （左后、右后、左前、右前）。轮子往复可能抵消，不能仅凭计数判定打滑。
+              相同目标不重置计时。
+  radio       与 goto 参数相同，先停车等候；确认应答后再从 Crazyradio 发目标。
+              3 秒内仅接收 UART 解码出的绝对 GOTO，XY 各相差不超过 1 mm；
+              忽略 Z、偏航、时长，按 UDP 的速度和目标走同一导航逻辑。一次有效，
+              最近 32 个 command_id 去重。未开窗、无有效心跳或相对目标均不执行。
+  vel         linear [-0.5,0.5] m/s，angular [-3,3] rad/s。
+  rpm         left,right 分别为左右侧轮速，[-200,200] 转/分钟。
+              vel、rpm 为点动，必须持续刷新，300 ms 未更新即停车，心跳不能替代。
+  stop        任何控制器均可停车，清除目标和开窗。默认解除控制权；仅当前
+              所有者的新序号请求可带 keep_armed=true 保持解锁，不续期心跳。
+  disarm      同样停车并解除控制权。
+  estop       任何控制器均可急停并锁存，stop/disarm 不能清除。
+  reset       清除普通急停，仍为未解锁。不能清除轮速反馈故障，也不能抢占控制权。
+
+控制周期约 20 ms。只有 arm 建立控制权；收到 arm 应答后才能运动。心跳间隔
+达到 300 ms、Wi-Fi 断开、定位 250 ms 未更新、定位异常或 supervisor 故障均会
+停车并解除控制权。循环暂停后先查超时，晚到的心跳不能重新解锁。编码器反馈
+故障会锁存急停，断电排查后再重启程序。急停和防重放记录不跨重启保存。
+state 中的 boot_id 每次车端程序启动时重新生成。上位机依据新遥测刷新故障、
+清除该车旧轨迹和轮速历史，不会自动解锁或继续任务。仍在运行的上位机
+会持续重发人工急停，但不会把车端自身锁存的驱动故障转为人工急停。
+
+应答从同一车端端口发回请求源地址和端口；另向所有者及有效订阅者约 30 Hz 推送。
+字段：v=1、id、group、session（回显）、seq（该会话最近接受序号，无则 0）、
+cmd="state"、armed（仅该会话持有控制权时为 true）、estop、enabled、valid
+（定位新鲜）、x/y（m）、heading（度）、speed（平面速率 m/s）、angular
+（飞控陀螺仪 Z 轴 rad/s）、pose_age_ms（最近有效遥测接收距今毫秒数）、battery
+（Crazyflie 百分比，不是电机电池）、state（如 goto、arrived、stalled）、
+fault（空串表示无硬件故障）、rpm、counts、pwm、setpoint（均为四轮数组，
+分别为转/分钟、累计计数、带符号占空比、斜坡限速后的目标转/分钟）、
+ms（本机 ticks_ms，会回绕）、frame（本次运行有效遥测帧计数）。
+拒绝包增加 error，例如 stale、busy、disabled、pose、estop。valid=false 时
+不要使用上次位置；应答只说明命令是否被接受，不能代替实际到达和反馈检查。

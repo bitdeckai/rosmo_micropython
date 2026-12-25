@@ -67,6 +67,10 @@ python .\swarm_goto.py --target radio://0/80/2M/E7E7E7E7E7 2 1 0 0
 
 两路新目标替换旧目标，Radio 的 `--relative` 按世界轴增量计算。Radio ACK 只表示已转发，不是到达；发送端退出不会停车。只控制 XY，忽略 Z、最终 Yaw 和 duration，距离小于 5 cm 停车。遥测超时 250 ms、扩展板故障、翻倒/锁定、导航超时 30 s 或驱动时 5 s 无明显进展均取消导航。Wi-Fi 断网会取消网页目标，关闭网页不等于断网。当前没有避障，也无法仅凭 UART 数据持续到达确认 Lighthouse 基站仍可见。
 
+## 6. Bitdeck Car Swarm Studio 集群模式
+
+使用独立的 [RosMo_Swarm.py](RosMo_Swarm.py) 替代网页服务，不要同时运行。先在断开电机动力、`drive=false` 的只读模式下验证通信。详见[上位机操作](../bitdeck_car_swarm/README.md)、[UDP 协议](doc/swarm.txt)和[四轮接线与标定](doc/wheels.txt)。旧版引脚与 v0.9 图纸不同，必须逐车核实。
+
 ## 常见问题
 
 | 现象 | 处理方法 |

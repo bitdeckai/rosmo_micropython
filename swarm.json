@@ -1,0 +1,24 @@
+{
+  "id": 1,
+  "name": "",
+  "group": 1,
+  "port": 4210,
+  "controller_ip": "",
+  "drive": true,
+  "drive_mode": "pid",
+  "encoder_only": false,
+  "wheels": {
+    "layout": "legacy",
+    "pcnt": "x4",
+    "start_duty": 0.14,
+    "feedforward": {"ks": 0.05, "kv": 0.003},
+    "usb_free": false,
+    "gpio0_verified": false,
+    "confirmed": true,
+    "uart0_free": true,
+    "cpr": [693.0, 693.1, 693.2, 694.8],
+    "signs": [1, -1, 1, -1],
+    "diameter": 0.044,
+    "track": 0.073
+  }
+}
