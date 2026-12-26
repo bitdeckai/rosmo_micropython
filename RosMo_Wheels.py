@@ -271,6 +271,7 @@ class Wheels:
     def _attach(self, pins, wheels, pcnt=False):
         self.fault = ""
         self.fault_info = None
+        self.recovery = None
         self._last = None
         self._wheels = wheels
         self._snapshot = [0] * 4
@@ -342,7 +343,54 @@ class Wheels:
                 try:
                     output.duty_u16(0)
                 except Exception:
-                    self.fault = self.fault or "stop"
+                    self.fault = "stop"
+                    self.recovery = None
+
+    def recover_feedback(self, now, stationary):
+        # Only observe passive encoder motion; never pulse a blocked motor.
+        if self._closed or not self.fault.startswith("feedback:"):
+            return False
+        if any(w.target or w.setpoint or w.pwm for w in self._wheels):
+            return False
+        index = _NAMES.index(self.fault.split(":")[1])
+        counts = [w.count for w in self._wheels]
+        elapsed = time.ticks_diff(now, self._last)
+        self._last = now
+        if self.recovery is None or not 0 < elapsed <= 250:
+            self.recovery = "settle"
+            self._quiet_ms = 0
+        elif counts != self._snapshot:
+            self._quiet_ms = 0
+            if self.recovery == "roll" and counts[index] != self._snapshot[index]:
+                self._samples += 1
+                if self._samples >= 3 and abs(counts[index] - self._origin) >= self._wheels[index].cpr / 8:
+                    self.recovery = "stop"
+        elif stationary:
+            self._quiet_ms += elapsed
+        else:
+            self._quiet_ms = 0
+        self._snapshot[:] = counts
+        if self._quiet_ms >= 500:
+            if self.recovery == "settle":
+                self._origin = counts[index]
+                self._samples = 0
+                self.recovery = "roll"
+            elif self.recovery == "stop":
+                return self.clear_feedback(now)
+        return False
+
+    def clear_feedback(self, now):
+        if (self._closed or not self.fault.startswith("feedback:") or self.recovery not in ("roll", "stop")
+                or self._quiet_ms < 500 or not 0 <= time.ticks_diff(now, self._last) < 100
+                or any(w.target or w.setpoint or w.pwm or w.count != count
+                       for w, count in zip(self._wheels, self._snapshot))):
+            return False
+        for wheel, count in zip(self._wheels, self._snapshot):
+            wheel.previous = count
+            wheel.rpm = 0
+        self.fault = ""
+        self.fault_info = self.recovery = None
+        return True
 
     def tick(self, now):
         if self.fault:
@@ -402,6 +450,8 @@ class Wheels:
             "pwm": [w.pwm for w in self._wheels],
             "setpoint": [w.setpoint for w in self._wheels],
             "fault": self.fault,
+            "recovery": self.recovery,
+            "reset_ready": self.recovery == "roll" and self._quiet_ms >= 500,
             "fault_info": self.fault_info,
         }
 

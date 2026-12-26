@@ -38,7 +38,7 @@
 
 ## 3. 配置 Wi-Fi 并上传代码
 
-1. 在电脑上编辑并保存 [`secrets.py`](secrets.py)，把 `WIFI_NAME` 和 `WIFI_PASS` 改成你的 **2.4 GHz Wi-Fi** 名称和密码。不要公开或提交填有真实密码的文件。
+1. 在电脑上新建本地文件 `secrets.py`，用字符串变量 `WIFI_NAME` 和 `WIFI_PASS` 分别设置 **2.4 GHz Wi-Fi** 名称和密码。该文件不随仓库分发，不要公开或提交。
 2. 在 Thonny 选择「视图 → 文件」。左上「此电脑」是本地文件，左下「MicroPython 设备」才是开发板上的文件。
 3. 在左上选择项目根目录的所有 `.py` 文件，右键「上传到 /」。不需要上传 `__pycache__`、`images` 或文档，也不要修改板子已有的 `boot.py`。
 4. 确认左下能看到 `micropyserver.py`、`secrets.py`、`RosMo_WebServer.py` 等文件。只运行电脑上的入口文件，不会自动把它的依赖传到板上。
@@ -69,7 +69,7 @@ python .\swarm_goto.py --target radio://0/80/2M/E7E7E7E7E7 2 1 0 0
 
 ## 6. Bitdeck Car Swarm Studio 集群模式
 
-使用独立的 [RosMo_Swarm.py](RosMo_Swarm.py) 替代网页服务，不要同时运行。先在断开电机动力、`drive=false` 的只读模式下验证通信。详见[上位机操作](../bitdeck_car_swarm/README.md)、[UDP 协议](doc/swarm.txt)和[四轮接线与标定](doc/wheels.txt)。旧版引脚与 v0.9 图纸不同，必须逐车核实。
+使用独立的 [RosMo_Swarm.py](RosMo_Swarm.py) 替代网页服务，不要同时运行。同步上传 [uart2_protocol.py](uart2_protocol.py) 和 [rosmo_radio.py](rosmo_radio.py)。按 MAC 识别时车端编号可相同；各 Bolt 的 Radio 地址必须不同。纯 Radio 另需 GPIO17 TX 接 Bolt RX2。先在断开电机动力、`drive=false` 的只读模式下验证通信。详见[上位机操作](../rosmo_swarm/README.md)、[UDP 与 Radio 协议](doc/swarm.txt)和[四轮接线与标定](doc/wheels.txt)。旧版引脚与 v0.9 图纸不同，必须逐车核实。
 
 ## 常见问题
 

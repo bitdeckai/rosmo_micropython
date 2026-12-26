@@ -3,9 +3,11 @@ import json
 import errno
 import math
 import os
+import struct
 import time
 
-from uart2_protocol import Decoder, GOTO
+import rosmo_radio
+from uart2_protocol import Decoder, GOTO, RADIO_INFO, RADIO_COMMAND
 
 
 POSE_MS = 250
@@ -14,9 +16,12 @@ RADIO_MS = 3000
 STALL_MS = 10000
 GOTO_TIMEOUT_MS = 600000
 MAX_PACKET = 1200
+PUBLISH_MS = 33
+TX_BUSY = (errno.EAGAIN, getattr(errno, "ENOMEM", 12), getattr(errno, "ENOBUFS", 105))
 STOPS = ("stop", "disarm", "estop")
+RADIO_PEER = ("radio", 0)
 COMMANDS = STOPS + ("hello", "arm", "heartbeat", "reset", "goto", "radio", "vel", "rpm",
-                    "pose", "radio_pose")
+                    "pose", "radio_pose", "clear_feedback")
 diff = getattr(time, "ticks_diff", lambda a, b: a - b)
 
 
@@ -95,11 +100,17 @@ class Swarm:
         if self.drive_mode not in ("pi", "pid", "pwm", "pose_pi"):
             raise ValueError("drive_mode must be pi, pid, pwm or pose_pi")
         self.wheels = wheels if config.get("drive") is True else None
-        self.decoder = Decoder()
+        self.decoder = Decoder(swarm=True)
+        self.bolt = self.bolt_seen = None
+        self.radio_route = None
+        self.radio_uart = None
+        self.downlinks = {}
+        self.radio_reply = None
         self.owner = self.received = self.target = self.window = None
         self.route = None
         self.route_index = 0
         self.estop = False
+        self.manual_estop = False
         self.keep_on_stall = False
         self.stall_info = None
         self.fault = ""
@@ -109,6 +120,9 @@ class Swarm:
         self.forward_speed = 0
         self.frame = 0
         self.last_frame = None
+        self.last_uart_rx = self.last_telemetry = None
+        self.last_decode_error = None
+        self.pose_issue = "uart_wait"
         self.ids = []
         self.sequences = {}
         self.observers = {}
@@ -116,7 +130,7 @@ class Swarm:
     def stop(self, reason, release=True):
         if self.wheels:
             self.wheels.stop()
-            self.fault = self.fault or self.wheels.status()["fault"]
+            self.fault = self.wheels.status()["fault"] or self.fault
             if self.fault:
                 self.estop = release = True
         self.target = self.window = None
@@ -132,7 +146,11 @@ class Swarm:
         # Check before processing queued commands or fresh UART data after a pause.
         if self.received is not None and not self.valid(now):
             self.received = None
+            self.pose_issue = "uart_timeout"
         if not self.owner:
+            return
+        if (self.owner[0] == RADIO_PEER or self.owner in self.downlinks) and not self.radio_info(now):
+            self.stop("offline")
             return
         if not 0 <= diff(now, self.heartbeat) < LEASE_MS:
             self.stop("heartbeat_timeout")
@@ -158,11 +176,30 @@ class Swarm:
                       battery=self.battery, state=self.mode, fault=self.fault,
                       ms=now, frame=self.frame, boot_id=self.boot_id,
                       pose_v1=self.drive_mode in ("pi", "pid"), route_index=self.route_index,
-                      task_timer=True)
+                      task_timer=True, mac_target=True, bolt=self.radio_info(now))
+        if client in self.downlinks:
+            result["radio_tx"] = self.downlinks[client][0]
+        if not result["valid"]:
+            result["pose_issue"] = self.pose_issue or "uart_timeout"
+            result["uart_errors"] = self.decoder.errors
+            if self.last_uart_rx is not None:
+                result["uart_rx_age_ms"] = diff(now, self.last_uart_rx)
+            if result["pose_issue"] == "uart_timeout":
+                if self.last_uart_rx is None or diff(now, self.last_uart_rx) >= POSE_MS:
+                    result["pose_issue"] = "uart_silent"
+                elif self.last_telemetry is not None and diff(now, self.last_telemetry) < POSE_MS:
+                    result["pose_issue"] = "uart_repeat"
+                elif self.last_decode_error is not None and diff(now, self.last_decode_error) < POSE_MS:
+                    result["pose_issue"] = "uart_decode"
+                else:
+                    result["pose_issue"] = "uart_no_pose"
         for field in ("rpm", "counts", "pwm", "setpoint"):
             result[field] = data.get(field, zero)
         if data.get("fault_info"):
             result["fault_info"] = data["fault_info"]
+        if data.get("recovery"):
+            result["recovery"] = data["recovery"]
+            result["reset_ready"] = data.get("reset_ready") is True and self.stationary(now)
         if self.encoders:
             if not self.wheels:
                 result["drive_mode"] = "encoder"
@@ -188,7 +225,12 @@ class Swarm:
                     return None
                 return dict(v=1, cmd="device", device="BitdeckCar", nonce=nonce,
                             id=self.id, group=self.group, name=self.name, mac=self.mac,
-                            port=self.port, enabled=self.wheels is not None, estop=self.estop)
+                            port=self.port, enabled=self.wheels is not None, estop=self.estop,
+                            mac_target=True, bolt=self.radio_info(now))
+            if "target_mac" in packet:
+                if not self.mac or packet["target_mac"] != self.mac:
+                    return None
+                packet["id"] = self.id
         session = packet.get("session") if type(packet) is dict else None
         client = (peer, session if valid_session(session) else "")
         error = validate(packet, self.id)
@@ -202,7 +244,7 @@ class Swarm:
         # Even a stale emergency packet may inhibit motion, never enable it.
         if cmd in STOPS:
             if cmd == "estop":
-                self.estop = True
+                self.manual_estop = self.estop = True
             keep = (cmd == "stop" and packet.get("keep_armed") is True and
                     client == self.owner and seq > seen and not self.estop)
             self.stop("stopped" if cmd == "stop" else "disarmed", not keep)
@@ -220,19 +262,41 @@ class Swarm:
         if cmd in STOPS:
             return
         if cmd == "hello":
+            if "radio_tx" in packet:
+                token = packet["radio_tx"]
+                if (type(token) is not int or not 0 <= token <= 0xffffffff or
+                        not self.mac or packet.get("target_mac") != self.mac or
+                        not self.radio_info(now) or packet.get("bolt") != self.bolt):
+                    return "bolt_mismatch"
+                if any(other != client and binding[0] == token for other, binding in self.downlinks.items()):
+                    return "radio_conflict"
+                self.downlinks[client] = (token, self.bolt)
             if client not in self.observers and len(self.observers) >= 8:
-                oldest = max(self.observers, key=lambda k: diff(now, self.observers[k]))
+                oldest = max((k for k in self.observers if k != self.owner),
+                             key=lambda k: diff(now, self.observers[k]))
                 del self.observers[oldest]
+                self.downlinks.pop(oldest, None)
             self.observers[client] = now
             return
         if self.controller_ip and client[0][0] != self.controller_ip:
             return "controller_ip"
         if self.owner and client != self.owner:
             return "busy"
+        if cmd == "clear_feedback":
+            if client[0] != RADIO_PEER:
+                stamp = packet.get("stamp")
+                if (packet.get("boot_id") != self.boot_id or type(stamp) is not int
+                        or not 0 <= stamp < 1 << 30 or not 0 <= diff(now, stamp) < LEASE_MS):
+                    return "expired"
+            if (self.owner or not self.estop or not self.fault.startswith("feedback:")
+                    or not self.stationary(now) or self.wheels.clear_feedback(now) is not True):
+                return "feedback_not_ready"
+            self.finish_recovery()
+            return "fault" if self.fault else None
         if cmd == "reset":
             if self.fault:
                 return "fault"
-            self.estop = False
+            self.manual_estop = self.estop = False
             self.stop("disarmed")
             return
         if self.estop:
@@ -257,6 +321,8 @@ class Swarm:
             self.stop("unsupported", False)
             return "requires_pi"
         if cmd in ("goto", "radio", "pose", "radio_pose"):
+            if cmd in ("radio", "radio_pose") and packet.get("bolt") != self.radio_info(now):
+                return "bolt_mismatch"
             goal = (packet["x"], packet["y"], packet["speed"])
             if cmd in ("pose", "radio_pose"):
                 if self.drive_mode not in ("pi", "pid"):
@@ -302,9 +368,89 @@ class Swarm:
         self.speed_integral = self.throttle = 0
         self.last_control = now
 
+    def radio_info(self, now):
+        if self.bolt_seen is not None and 0 <= diff(now, self.bolt_seen) < 1500:
+            return self.bolt
+        return None
+
+    def radio_command(self, raw, now):
+        code, count, token, seq = struct.unpack("<BBII", raw[2:12])
+        downlink = raw[:2] == b"RD"
+        if downlink:
+            for client, binding in self.downlinks.items():
+                if binding == (token, self.bolt):
+                    break
+            else:
+                return
+            if not self.radio_info(now) and (code >= len(rosmo_radio.COMMANDS) or
+                                             rosmo_radio.COMMANDS[code] not in STOPS):
+                return
+        else:
+            if not self.radio_uart or not self.mac or not self.radio_info(now):
+                return
+            client = (RADIO_PEER, "%032x" % token)
+        if code >= 128:
+            offset = code - 128
+            if client != self.owner or not 0 <= offset < count <= 60:
+                return
+            if offset == 0:
+                self.radio_route = (token, seq, count, [])
+            if not self.radio_route or self.radio_route[:3] != (token, seq, count):
+                return
+            points = self.radio_route[3]
+            if len(points) != offset:
+                self.radio_route = None
+                return
+            for n in range(min(4, count-offset)):
+                points.append(list(struct.unpack("<hh", raw[12+4*n:16+4*n])))
+            return
+        via = []
+        if self.radio_route and self.radio_route[:2] == (token, seq):
+            via = self.radio_route[3]
+            self.radio_route = None
+        try:
+            _, boot, stamp, packet = rosmo_radio.unpack_command(raw, via)
+        except ValueError:
+            return
+        cmd = packet["cmd"]
+        packet.update(v=1, id=self.id, session=client[1])
+        if downlink and cmd == "clear_feedback":
+            packet.update(boot_id=self.boot_id, stamp=stamp)
+        error = validate(packet, self.id)
+        if cmd not in STOPS and cmd != "hello":
+            if (boot != int(self.boot_id[:8], 16) or stamp >= (1 << 30)
+                    or not 0 <= diff(now, stamp) < LEASE_MS):
+                error = "expired"
+        if not error:
+            error = self.command(client, packet, now)
+        if downlink:
+            if not error:
+                self.observers[client] = now
+            if self.radio_reply and (error or cmd != "heartbeat"):
+                self.radio_reply(self.state(client, now, error), client[0], now)
+            return
+        state = self.state(client, now, error)
+        for part in rosmo_radio.status_packets(token, seq, state, self.bolt.split("/")[-1]):
+            if self.radio_uart.write(part) != len(part):
+                print("Radio UART status write incomplete")
+                if self.owner == client:
+                    self.stop("offline")
+                return
+
     def uart(self, data, now):
         self.guard(now)
+        if data:
+            self.last_uart_rx = now
+        errors = self.decoder.errors
         for kind, msg in self.decoder.feed(data):
+            if kind == RADIO_INFO:
+                if self.bolt and msg != self.bolt and self.owner:
+                    self.stop("offline")
+                self.bolt, self.bolt_seen = msg, now
+                continue
+            if kind == RADIO_COMMAND:
+                self.radio_command(msg, now)
+                continue
             if kind == GOTO:
                 cid = msg["command_id"]
                 if cid in self.ids:
@@ -316,12 +462,15 @@ class Swarm:
                 if abs(x - msg["x_m"]) <= 0.001 and abs(y - msg["y_m"]) <= 0.001:
                     self.goto(self.window, now)
                 continue
+            self.last_telemetry = now
             x, y, yaw = msg["x_m"], msg["y_m"], msg["yaw_deg"]
             vx, vy = msg["vx_mps"], msg["vy_mps"]
             if (msg["supervisor"] & 0x0860 or not within(x, 10) or not within(y, 10)
                     or not within(yaw, 360) or not within(vx, 100) or not within(vy, 100)
                     or not within(msg["gyro_z_dps"], 4000)):
                 self.received = None
+                self.pose_issue = ("supervisor:%04X" % msg["supervisor"]
+                                   if msg["supervisor"] & 0x0860 else "pose_range")
                 if self.owner:
                     self.stop("invalid_pose")
                 continue
@@ -339,7 +488,10 @@ class Swarm:
             self.omega = math.radians(msg["gyro_z_dps"])
             self.battery = msg["battery_pct"]
             self.received = now
+            self.pose_issue = None
             self.frame += 1
+        if self.decoder.errors != errors:
+            self.last_decode_error = now
 
     def steer_pose(self, now):
         # Look ahead along the polyline; intermediate samples are not stop points.
@@ -482,8 +634,21 @@ class Swarm:
         else:
             self.wheels.set_velocity(linear, angular)
 
+    def stationary(self, now):
+        return self.valid(now) and self.speed < .03 and abs(self.omega) < .10
+
+    def finish_recovery(self):
+        self.fault = ""
+        self.estop = self.manual_estop
+        self.radio_route = None
+        self.stop("disarmed")
+
     def tick(self, now):
         self.guard(now)
+        if self.wheels and self.fault.startswith("feedback:") and not self.owner:
+            if self.wheels.recover_feedback(now, self.stationary(now)) is True:
+                self.finish_recovery()
+            return
         if self.wheels and not self.fault:
             if self.target:
                 self.steer(now)
@@ -494,44 +659,79 @@ class Swarm:
                 self.stop("fault")
 
     def subscribers(self, now):
-        for client in list(self.observers):
-            if diff(now, self.observers[client]) >= 2000:
-                del self.observers[client]
-            elif client != self.owner:
-                yield client
         if self.owner:
             yield self.owner
+        for client in list(self.observers):
+            if client != self.owner and diff(now, self.observers[client]) >= 2000:
+                del self.observers[client]
+                self.downlinks.pop(client, None)
+            elif client != self.owner:
+                yield client
 
 
 def send(sock, state, peer):
+    data = json.dumps(state).encode()
     try:
-        sock.sendto(json.dumps(state).encode(), peer)
+        sock.sendto(data, peer)
     except OSError as exc:
-        if exc.args[0] != errno.EAGAIN:
+        if exc.args[0] not in TX_BUSY:
             raise
-        print("UDP state queue full", peer)
+        return exc.args[0]
 
 
 def run(car, sock, uart, wlan):
+    car.radio_uart = uart
     last = polled = published = time.ticks_ms()
     connected = False
+    interval = PUBLISH_MS
+    blocked_owner = None
+    blocked_since = last
+    last_warning = None
+
+    def transmit(state, peer, now):
+        nonlocal interval, published, blocked_owner, blocked_since, last_warning
+        error = send(sock, state, peer)
+        owner_reply = car.owner and car.owner == (peer, state.get("session"))
+        if not error:
+            if owner_reply:
+                blocked_owner = None
+            return True
+        # Never retry an old state or sleep in the control loop. Commands still get priority.
+        interval = min(132, interval * 2)
+        published = now
+        if owner_reply and blocked_owner != car.owner:
+            blocked_owner, blocked_since = car.owner, now
+        if last_warning is None or diff(now, last_warning) >= 2000:
+            print("UDP TX busy, dropped packet; errno", error, "peer", peer)
+            last_warning = now
+        return False
+
+    car.radio_reply = transmit
     while True:
         now = time.ticks_ms()
         car.guard(now)
+        if blocked_owner is not None:
+            if blocked_owner != car.owner:
+                blocked_owner = None
+            elif diff(now, blocked_since) >= LEASE_MS:
+                car.stop("offline")
+                blocked_owner = None
+                print("UDP TX timeout, disarmed")
         if diff(now, last) >= 20:
             last = now
             car.tick(now)
         if diff(now, polled) >= 10:
             if diff(now, polled) >= POSE_MS:
-                car.decoder = Decoder()
+                car.decoder = Decoder(swarm=True)
                 uart.read()
             polled = now
             data = uart.read(4096)
             if data:
                 car.uart(data, now)
-        if not wlan.isconnected():
+        if wlan is None or not wlan.isconnected():
             connected = False
-            if car.owner:
+            car.downlinks.clear()
+            if car.owner and car.owner[0] != RADIO_PEER:
                 car.stop("offline")
             time.sleep_ms(5)
             continue
@@ -546,13 +746,16 @@ def run(car, sock, uart, wlan):
         else:
             reply = car.receive(raw, peer, time.ticks_ms())
             if reply:
-                send(sock, reply, peer)
+                transmit(reply, peer, time.ticks_ms())
         now = time.ticks_ms()
-        if diff(now, published) >= 33:
+        if diff(now, published) >= interval:
             published = now
             car.guard(now)
             for client in car.subscribers(now):
-                send(sock, car.state(client, now), client[0])
+                if client[0] != RADIO_PEER and not transmit(car.state(client, now), client[0], now):
+                    break
+            else:
+                interval = max(PUBLISH_MS, interval // 2)
         time.sleep_ms(1)
 
 
@@ -560,7 +763,6 @@ def main():
     import network
     import socket
     from machine import UART
-    from secrets import WIFI_NAME, WIFI_PASS
 
     with open("swarm.json") as stream:
         config = json.load(stream)
@@ -568,12 +770,23 @@ def main():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     car.mac = ":".join("%02X" % b for b in wlan.config("mac"))
-    wlan.connect(WIFI_NAME, WIFI_PASS)
+    if type(config.get("wifi", True)) is not bool:
+        raise ValueError("wifi must be true or false")
+    if config.get("wifi", True):
+        import rosmo_wifi
+        hostname = "rosmo_" + car.mac.replace(":", "")[-4:]
+        network.hostname(hostname)
+        print("Wi-Fi hostname:", hostname)
+        rosmo_wifi.setup(wlan, hostname, car.mac)
+    else:
+        wlan.active(False)
+        wlan = None
     uart = UART(1, baudrate=115200, rx=18, tx=17, rxbuf=4096, timeout=0)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.bind(("0.0.0.0", car.port))
-        sock.setblocking(False)
+        if wlan is not None:
+            sock.bind(("0.0.0.0", car.port))
+            sock.setblocking(False)
         if config.get("encoder_only"):
             from RosMo_Wheels import EncoderCheck
             car.encoders = EncoderCheck(config["wheels"])

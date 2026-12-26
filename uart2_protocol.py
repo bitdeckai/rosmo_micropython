@@ -8,6 +8,8 @@ SYNC = b"\xaa\x55"
 VERSION = 2
 TELEMETRY = 1
 GOTO = 2
+RADIO_INFO = 3
+RADIO_COMMAND = 4
 GOTO_ACK = 0x82
 GOTO_FORMAT = "<IfffffB"
 MAX_PAYLOAD = 256
@@ -29,7 +31,8 @@ def unpack_target(payload):
 
 
 class Decoder:
-    def __init__(self):
+    def __init__(self, swarm=False):
+        self.swarm = swarm
         self.buffer = b""
         self.errors = 0
 
@@ -71,3 +74,9 @@ class Decoder:
                 target["sequence"] = seq
                 target["time_ms"] = ms
                 yield kind, target
+            elif self.swarm and kind == RADIO_INFO and size == 7:
+                if payload[5] <= 125 and payload[6] <= 2:
+                    yield kind, ("%d/%s/%s" % (payload[5], ("250K", "1M", "2M")[payload[6]],
+                                               binascii.hexlify(payload[:5]).decode().upper()))
+            elif self.swarm and kind == RADIO_COMMAND and size == 30 and payload[:2] in (b"RS", b"RD"):
+                yield kind, payload

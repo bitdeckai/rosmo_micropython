@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from RosMo_Swarm import Swarm, run
 from uart2_protocol import GOTO_FORMAT
+import rosmo_radio
 
 
 PEER = ("controller", 5000)
@@ -60,6 +61,73 @@ class SwarmTest(unittest.TestCase):
         self.assertFalse(self.car.sequences)
         self.assertFalse(self.car.observers)
         self.assertFalse(self.wheels.method_calls)
+
+    def test_bolt_identity_and_bound_hybrid(self):
+        self.car.mac = "02:00:00:00:00:01"
+        self.car.uart(frame(3, bytes.fromhex("e7e7e7e7015002")), 0)
+        device = self.send("discover", nonce=SESSION)
+        self.assertEqual(device["bolt"], "80/2M/E7E7E7E701")
+        self.send("arm")
+        goal = dict(x=1, y=0, speed=.1)
+        self.assertEqual(self.send("radio", bolt="80/2M/E7E7E7E702", **goal)["error"], "bolt_mismatch")
+        self.send("radio", bolt=device["bolt"], **goal)
+        self.car.uart(radio(42), 10)
+        self.assertEqual(self.car.mode, "goto")
+        self.assertIsNone(self.car.radio_info(1500))
+
+    def test_radio_commands_feedback_and_watchdog(self):
+        self.car.mac = "02:00:00:00:00:01"
+        self.car.radio_uart = Mock()
+        self.car.radio_uart.write.return_value = 34
+        self.car.uart(frame(3, bytes.fromhex("e7e7e7e7015002")), 0)
+        boot = int(self.car.boot_id[:8], 16)
+        def exchange(command, now, **params):
+            self.car.radio_uart.reset_mock()
+            for raw in rosmo_radio.commands(42, now, boot, now-1, command, params):
+                self.car.uart(frame(4, raw), now)
+            chunks = [call.args[0] for call in self.car.radio_uart.write.call_args_list]
+            self.assertEqual([len(c) for c in chunks], [34]*3)
+            for chunk in chunks:
+                self.assertEqual(binascii.crc32(chunk[:-4]), struct.unpack("<I", chunk[-4:])[0])
+            return rosmo_radio.unpack_status(b"".join(c[7:-4] for c in chunks), 42, "E7E7E7E701")
+        self.assertFalse(exchange("hello", 1)["armed"])
+        self.assertTrue(exchange("arm", 20)["armed"])
+        self.assertTrue(exchange("heartbeat", 40)["armed"])
+        via = [[n*100, 0] for n in range(1, 7)]
+        state = exchange("pose", 60, x=.8, y=0, speed=.15, via=via, heading=90, timeout_ms=600000)
+        self.assertEqual(state["state"], "goto")
+        self.assertEqual(self.car.target[4], via)
+        self.car.uart(pose(), 220)
+        self.car.tick(340)
+        self.assertIsNone(self.car.owner)
+        self.assertEqual(self.car.mode, "heartbeat_timeout")
+        self.assertTrue(exchange("estop", 350)["estop"])
+        self.assertFalse(exchange("reset", 360)["estop"])
+        self.car.uart(pose(vx=0, vy=0), 370)
+        self.wheels.status.return_value.update(fault="feedback:FR", recovery="roll", reset_ready=True)
+        self.car.tick(380)
+        self.assertTrue(exchange("hello", 390)["reset_ready"])
+        self.wheels.clear_feedback.return_value = True
+        self.wheels.status.return_value.update(fault="", recovery=None, reset_ready=False)
+        state = exchange("clear_feedback", 400)
+        self.assertFalse(state["fault"] or state["armed"] or state["estop"] or state.get("error"))
+
+    def test_feedback_confirmation_rejects_expired_motion_and_other_faults(self):
+        self.car.fault = "feedback:FR"
+        self.send("estop", 1)
+        request = dict(boot_id=self.car.boot_id, stamp=1)
+        self.assertEqual(self.send("clear_feedback", 2, **request)["error"], "feedback_not_ready")
+        self.car.uart(pose(vx=0, vy=0), 310)
+        self.assertEqual(self.send("clear_feedback", 311, **request)["error"], "expired")
+        request["stamp"] = 310
+        self.car.fault = "reverse:FR"
+        self.assertEqual(self.send("clear_feedback", 312, **request)["error"], "feedback_not_ready")
+        self.wheels.clear_feedback.assert_not_called()
+        self.car.fault = "feedback:FR"
+        self.wheels.clear_feedback.return_value = True
+        state = self.send("clear_feedback", 313, **request)
+        self.assertFalse(state["fault"] or state["armed"])
+        self.assertTrue(state["estop"])
 
     def test_default_monitor_and_subscription(self):
         self.car = Swarm(self.config, self.wheels)
@@ -291,6 +359,54 @@ class SwarmTest(unittest.TestCase):
                          [0, 33, 66, 99])
         self.assertTrue(all(call.args[1] == PEER for call in sock.sendto.call_args_list))
 
+    def test_udp_tx_exhaustion_recovers_without_stopping_control_loop(self):
+        sock, uart, wlan = Mock(), Mock(), Mock()
+        wlan.ifconfig.return_value = ("127.0.0.1",)
+        uart.read.return_value = None
+        hello = dict(v=1, id=1, session=SESSION, seq=1, cmd="hello")
+        sock.recvfrom.side_effect = [(json.dumps(hello).encode(), PEER)] + [OSError(errno.EAGAIN)] * 400
+        sock.sendto.side_effect = [OSError(errno.ENOMEM), OSError(errno.ENOMEM)] + [1] * 10
+        self.now = 0
+
+        def advance(ms):
+            self.now += ms
+            if self.now > 300:
+                raise KeyboardInterrupt
+
+        with patch("RosMo_Swarm.time", ticks_ms=lambda: self.now, sleep_ms=advance):
+            with self.assertRaises(KeyboardInterrupt):
+                run(self.car, sock, uart, wlan)
+        self.assertEqual([json.loads(c.args[0])["ms"] for c in sock.sendto.call_args_list],
+                         [0, 66, 198, 264, 297])
+        self.assertEqual(self.wheels.tick.call_count, 15)
+
+    def test_udp_tx_failure_disarms_even_with_heartbeats(self):
+        self.send("arm")
+        sock, uart, wlan = Mock(), Mock(), Mock()
+        wlan.ifconfig.return_value = ("127.0.0.1",)
+        uart.read.side_effect = lambda size: pose()
+        self.now = 0
+
+        def receive(size):
+            if self.now % 50:
+                raise OSError(errno.EAGAIN)
+            packet = dict(v=1, id=1, session=SESSION, seq=self.now + 2, cmd="heartbeat")
+            return json.dumps(packet).encode(), PEER
+
+        def advance(ms):
+            self.now += ms
+            if self.now > 301:
+                raise KeyboardInterrupt
+
+        sock.recvfrom.side_effect = receive
+        sock.sendto.side_effect = OSError(errno.ENOMEM)
+        with patch("RosMo_Swarm.time", ticks_ms=lambda: self.now, sleep_ms=advance):
+            with self.assertRaises(KeyboardInterrupt):
+                run(self.car, sock, uart, wlan)
+        self.assertIsNone(self.car.owner)
+        self.assertEqual(self.car.mode, "offline")
+        self.wheels.stop.assert_called_once()
+
     def test_packet_rejection_and_reordered_commands(self):
         for raw in (b"\xff", b"[1]", b"{", b"x" * 513):
             self.assertIn("error", self.car.receive(raw, PEER, 0))
@@ -380,9 +496,47 @@ class SwarmTest(unittest.TestCase):
         self.alive(600)
         self.assertEqual(self.wheels.stop.call_count, 2)
 
+    def test_passive_recovery_never_rearms_or_clears_manual_stop(self):
+        for manual in (False, True):
+            self.assertTrue(self.send("arm", 0)["armed"])
+            self.wheels.status.return_value["fault"] = "feedback:FR"
+            self.car.tick(20)
+            if manual:
+                self.send("estop", 30)
+            self.wheels.recover_feedback.return_value = True
+            self.wheels.status.return_value["fault"] = ""
+            self.car.tick(40)
+            state = self.send("hello", 41)
+            self.assertFalse(state["armed"])
+            self.assertFalse(state["fault"])
+            self.assertEqual(state["estop"], manual)
+            self.assertIsNone(self.car.target)
+            self.assertIsNone(self.car.owner)
+
+    def test_uart_timeout_diagnostics_and_fresh_frame_recovery(self):
+        data = pose()
+        self.car.uart(data, 20)
+        self.send("arm", 20)
+        state = self.send("hello", 270)
+        self.assertEqual(state["pose_issue"], "uart_silent")
+        self.assertEqual(state["uart_rx_age_ms"], 250)
+        self.assertFalse(state["armed"])
+        self.car.uart(frame(3, bytes.fromhex("e7e7e7e7015002")), 280)
+        self.assertEqual(self.send("hello", 280)["pose_issue"], "uart_no_pose")
+        self.car.uart(data[:-1] + bytes([data[-1] ^ 1]), 290)
+        self.assertEqual(self.send("hello", 290)["pose_issue"], "uart_decode")
+        self.car.uart(data, 300)
+        self.assertEqual(self.send("hello", 300)["pose_issue"], "uart_repeat")
+        self.car.uart(pose(), 320)
+        state = self.send("hello", 320)
+        self.assertTrue(state["valid"])
+        self.assertFalse(state["armed"])
+        self.assertNotIn("pose_issue", state)
+
     def test_telemetry_and_feedback_interlocks(self):
         self.send("arm")
         self.car.uart(pose(flags=0x20), 10)
+        self.assertEqual(self.send("hello", 10)["pose_issue"], "supervisor:0020")
         self.assertFalse(self.send("hello", 10)["valid"])
         self.assertIsNone(self.car.owner)
         data = pose()

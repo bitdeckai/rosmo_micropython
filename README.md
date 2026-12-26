@@ -26,7 +26,7 @@ The web ui is NOT currently using encoders, because I can only get one encoder t
 
 To try the webserver, copy everything to the esp32.  
 
-Edit secrets.py to give your wifi details.  
+For the web server, create a local `secrets.py` defining `WIFI_NAME` and `WIFI_PASS` as strings. Upload it to the board, but do not commit it.
 
 run RosMo_WebServer.py - if you run it in Thonny you can get the ip for the web page.  
 

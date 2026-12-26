@@ -389,6 +389,54 @@ class WheelTest(unittest.TestCase):
         self.assertEqual(car.fault_info["no_progress_ms"], 700)
         self.assertStopped()
 
+    def test_confirmed_feedback_clear_without_wheel_motion(self):
+        self.start()
+        car = self.car
+        car.set_rpm(20, 20)
+        for now in range(20, 721, 20):
+            car.tick(now)
+        for now in range(740, 1240, 20):
+            car.recover_feedback(now, True)
+        self.assertFalse(car.clear_feedback(1220))
+        car.recover_feedback(1240, True)
+        self.assertTrue(car.status()["reset_ready"])
+        edges(7, 4, 1)
+        self.assertFalse(car.clear_feedback(1241))
+        for now in range(1260, 1761, 20):
+            car.recover_feedback(now, True)
+        self.assertTrue(car.clear_feedback(1762))
+        car.tick(1780)
+        self.assertFalse(car.fault)
+        self.assertStopped()
+
+    def test_feedback_recovery_requires_fault_wheel_then_standstill(self):
+        self.start()
+        car = self.car
+        car.set_rpm(20, 20)
+        for now in range(20, 721, 20):
+            car.tick(now)
+        self.assertEqual(car.fault, "feedback:RL")
+        for now in range(740, 1761, 20):
+            self.assertFalse(car.recover_feedback(now, True))
+        self.assertEqual(car.recovery, "roll")
+        edges(7, 4, -100)
+        self.assertFalse(car.recover_feedback(1780, True))
+        self.assertEqual(car.recovery, "roll")
+        for now in range(1800, 1900, 20):
+            edges(38, 45, 15)
+            self.assertFalse(car.recover_feedback(now, False))
+            self.assertStopped()
+        self.assertEqual(car.recovery, "stop")
+        for now in range(1900, 2500, 20):
+            self.assertFalse(car.recover_feedback(now, False))
+        for now in range(2500, 2980, 20):
+            self.assertFalse(car.recover_feedback(now, True))
+        self.assertTrue(car.recover_feedback(2980, True))
+        car.tick(3000)
+        self.assertFalse(car.fault)
+        self.assertEqual(car.status()["rpm"], [0]*4)
+        self.assertStopped()
+
     def test_feedforward_zero_stop_restart_and_reverse(self):
         car = drive.Wheels(dict(self.config, feedforward=dict(ks=.05, kv=.003)), "pid")
         self.addCleanup(car.deinit)

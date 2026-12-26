@@ -1,0 +1,5 @@
+/wifi.json
+/wifi.json.tmp
+/secrets.py
+__pycache__/
+*.pyc

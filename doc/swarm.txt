@@ -1,23 +1,38 @@
-RosMo 车端 UDP 服务（可选，替代 WebServer）
+RosMo 车端 UDP / Radio 服务（可选，替代 WebServer）
 
 一、上传与只读验证
 1. 先切断电机电源；不要让原来的 main.py 自动运行 import RosMo_WebServer。
    如果板上已有该文件，先备份、停止程序并在板上改名，重启至空闲 REPL。
    两个程序不能同时占用 UART、PWM 或编码器。此方案不修改原 WebServer。
-2. 在 Thonny 选择 ESP32 MicroPython。把 uart2_protocol.py、swarm.json、
-   本机配置好的 secrets.py（WIFI_NAME、WIFI_PASS）上传到板上根目录。
+2. 在 Thonny 选择 ESP32 MicroPython。把 uart2_protocol.py、rosmo_radio.py、swarm.json、
+   rosmo_wifi.py 上传到板上根目录。新车无需 secrets.py；已有 secrets.py 仅在没有 wifi.json 时使用。
    把 RosMo_Swarm.py 也保存到根目录，打开这个脚本按 F5。无需安装 pip 包。
    手动运行成功后，按 Ctrl+C 停止程序，上传本项目 main.py 到开发板根目录。
    入口须在 import RosMo_Swarm 后调用 RosMo_Swarm.main()。按 RESET 或重新
    上电验证，不要按 F5。启动后保持锁定。恢复网页模式时移除这两行再启用网页入口。
    使用 STA 加入同一隔离局域网；从路由器确认各车 IPv4，建议固定租约。
-   每车设置唯一正整数 id，可大于 15 且无需连续；与上位机配置一致。
+   车端 id 和 group 可统一为 1，供旧协议兼容。新版上位机按 MAC 或 Bolt 地址分配本地编号和分组。
+   连接 Wi-Fi 前自动设置 DHCP 主机名为 rosmo_ 加 STA MAC 末四位，例如 7C:DF:A1:E0:42:D8 对应 rosmo_42D8。
+   首次无配置或启动时已知网络均连接失败，手机连接同名热点（WPA2，统一密码 rosmo123），
+   保持连接并打开 http://192.168.4.1 ，选择或输入 2.4 GHz 网络。仅在可信场地配网。
+   也可在上位机设备管理 → USB 配网，关闭 Thonny，选择车端 MicroPython 控制台串口，
+   点击写入并连接或开启配网热点后按 RESET。已配网车启动有 3 秒 USB 握手窗口。
+   配网期间不启动驱动或控制服务。获取 IP 后关闭热点，自动进入锁定状态，无需再次重启。
+   wifi.json 在板上明文保存最近 5 个网络，勿上传或分享。错误密码不会覆盖旧配置。
+   热点无人连接时约每分钟重试已知网络。运行中掉线只重连，不会开启热点。
    name 可选，最长 32 个字符，留空自动使用 Car 加编号。上电后在上位机
    “设备管理”中选择同一网段的网卡与 UDP 端口，点击“搜索实车 (Wi-Fi)”。
    group 是整数分组标签，不是权限；port 默认 4210。车辆总数由上位机配置决定。
    controller_ip 留空允许可信局域网内任一控制端申请控制；填写固定 IPv4 后仅
    该来源可以解锁、运动、续期和复位。其他主机仍可监视和请求停车。
-3. UART1 为 115200，ESP RX18 接定位板 TX2，TX17 不需要接线，共地，3.3 V。
+3. UART1 为 115200，ESP RX18 接定位板 TX2，共地，3.3 V。新版单向固件不接 Bolt RX2。
+   Radio 下发（radio_tx）要求开启 Wi-Fi，更新 RosMo_Swarm.py 和 uart2_protocol.py，保留 rosmo_radio.py。
+   UDP hello 绑定 MAC、Bolt 和会话；RD 下发命令与心跳，车端直接经 UDP 回报，不向 Bolt 写串口。
+   以下纯 Radio 仅适用于旧双向固件，还需 ESP TX17 接 Bolt RX2。
+   每块 Bolt 设置不同的 40 位地址并升级 app_uart。纯 Radio 可保留 Wi-Fi，或设置 "wifi":false
+   禁用 UDP，此时无需 secrets.py。controller_ip 限制仍生效，设为固定 IP 时禁止 Radio 解锁。
+   纯 Radio 经 App Channel 传递控制指令与心跳，状态经 UART 回传；USB 应答不代表车辆确认。
+   仅在可信环境使用，地址、会话及 CRC 不是身份认证。先验证回传、停车、丢包、断联及硬件急停。
    需要 uart2_protocol.py 对应的 v2 遥测。车头角 = yaw_deg - 90°，
    范围 [-180,180)，世界 +X 为 0°，逆时针为正。检查坐标、朝向和电量。
 4. 当前 swarm.json 专用于已核实 legacy 电机、AB 接线和 UART0 隔离的 Car01，
@@ -80,7 +95,9 @@ pi 和 pid 的 counts 为实际计数，只有 pi 和 pid 的 rpm 和 setpoint �
 发现设备：在指定局域网内向车端端口广播
 {"v":1,"cmd":"discover","nonce":"0123456789abcdef0123456789abcdef"}。
 nonce 为随机 32 位十六进制串。车端以单播回送 cmd=device、device=BitdeckCar、
-v、nonce、id、name、group、port、mac、enabled（驱动已配置）、estop。
+v、nonce、id、name、group、port、mac、enabled（驱动已配置）、estop、mac_target、bolt。
+bolt 例如 80/2M/E7E7E7E701，超过 1.5 秒无身份帧则为空。请求带 target_mac 时按 MAC
+寻址，不匹配则丢弃；未带时仍核对车端 id。应答保留车端 id/group，上位机按来源和 MAC 映射。
 发送方从响应源地址取得实际 IPv4。发现不建立会话、不订阅、不续期或解锁。
 MAC 用于匹配设备，并非身份认证。部署时只使用可信隔离网络。
 
@@ -114,7 +131,7 @@ route_index 从 0 开始。连续跟踪后必要时 aligning 原地对准，再 
               航向误差减少量和接近距离。pose_pi 还返回四轮原始计数净变化
               （左后、右后、左前、右前）。轮子往复可能抵消，不能仅凭计数判定打滑。
               相同目标不重置计时。
-  radio       与 goto 参数相同，先停车等候；确认应答后再从 Crazyradio 发目标。
+  radio       与 goto 参数相同，另带当前 bolt 字段，先停车等候；确认应答后再从 Crazyradio 发目标。
               3 秒内仅接收 UART 解码出的绝对 GOTO，XY 各相差不超过 1 mm；
               忽略 Z、偏航、时长，按 UDP 的速度和目标走同一导航逻辑。一次有效，
               最近 32 个 command_id 去重。未开窗、无有效心跳或相对目标均不执行。
@@ -126,16 +143,24 @@ route_index 从 0 开始。连续跟踪后必要时 aligning 原地对准，再 
   disarm      同样停车并解除控制权。
   estop       任何控制器均可急停并锁存，stop/disarm 不能清除。
   reset       清除普通急停，仍为未解锁。不能清除轮速反馈故障，也不能抢占控制权。
+  clear_feedback  仅在 reset_ready=true 时人工确认清除反馈故障，仍锁定，不解除人工急停。
+              UDP 回传 boot_id 和 stamp（最近状态 ms，须在 300 ms 内）。Radio 使用原有启动和时间校验，
+              指令码 11、状态 flags 位 6 表示可确认。无控制权、有效定位、静止且零输出才可清除。
 
 控制周期约 20 ms。只有 arm 建立控制权；收到 arm 应答后才能运动。心跳间隔
-达到 300 ms、Wi-Fi 断开、定位 250 ms 未更新、定位异常或 supervisor 故障均会
+达到 300 ms、UDP 控制时 Wi-Fi 断开、定位 250 ms 未更新、定位异常或 supervisor 故障均会
 停车并解除控制权。循环暂停后先查超时，晚到的心跳不能重新解锁。编码器反馈
-故障会锁存急停，断电排查后再重启程序。急停和防重放记录不跨重启保存。
+故障立即停车，取消任务和控制权。仅 feedback:* 支持被动恢复，详见 wheels.txt。
+UDP recovery 为 settle（等待停稳）、roll（等待故障轮滚动）或 stop（等待再次停稳）。
+人工急停独立锁存，恢复不会重新解锁。急停和防重放记录不跨重启保存。
 state 中的 boot_id 每次车端程序启动时重新生成。上位机依据新遥测刷新故障、
 清除该车旧轨迹和轮速历史，不会自动解锁或继续任务。仍在运行的上位机
 会持续重发人工急停，但不会把车端自身锁存的驱动故障转为人工急停。
 
 应答从同一车端端口发回请求源地址和端口；另向所有者及有效订阅者约 30 Hz 推送。
+遇到 UDP 发送资源不足（如 errno 12 ENOMEM），丢弃本次报文、降低周期推送频率，
+优先应答指令，成功后逐步恢复。UDP 控制端连续 300 ms 无法发出回传时停车上锁，
+服务继续运行，不自动解锁或续跑。发送成功仅代表本机协议栈接受，不保证对端收到。
 字段：v=1、id、group、session（回显）、seq（该会话最近接受序号，无则 0）、
 cmd="state"、armed（仅该会话持有控制权时为 true）、estop、enabled、valid
 （定位新鲜）、x/y（m）、heading（度）、speed（平面速率 m/s）、angular
